@@ -17,6 +17,7 @@
 #include <atomic>
 #include <map>
 #include <unordered_map>
+#include <future>
 #define GET_X_LPARAM(lParam) ((int)(short)LOWORD(lParam))
 #define GET_Y_LPARAM(lParam) ((int)(short)HIWORD(lParam))
 #define IDI_MYICON 1000
@@ -56,6 +57,9 @@
 #define ID_SPIN_Y_DOWN 1033
 #define ID_SPIN_SIZE_UP 1034
 #define ID_SPIN_SIZE_DOWN 1035
+#define ID_PREVIEW_POPUP 1036
+#define TIMER_PREPARE_PREVIEW 1037
+#define TIMER_SHOW_PREVIEW 1038
 #define WM_UPDATE_MONITOR_NAMES (WM_APP + 1)
 #define WM_SHOW_AND_MESSAGE (WM_APP + 2)
 using namespace Gdiplus;
@@ -69,6 +73,10 @@ struct ImageFile {
     std::wstring path;
     std::wstring filename;
     ImageSettings settings;
+    std::shared_ptr<Gdiplus::Bitmap> thumbnail;
+    bool thumbnailValid = false;
+    int originalWidth = 0;
+    int originalHeight = 0;
 };
 struct MonitorInfo {
     int index;
@@ -77,6 +85,14 @@ struct MonitorInfo {
     std::wstring deviceID;
     HMONITOR handle;
     RECT rect;
+};
+struct PreviewWindowData {
+    std::wstring errorText;
+    std::shared_ptr<Gdiplus::Bitmap> thumbnail;
+    int winWidth, winHeight;
+    int scaledW, scaledH;
+    int imageOffsetX, imageOffsetY;
+    bool showLoading;
 };
 struct MessageBoxData {
     std::wstring message;
@@ -447,6 +463,12 @@ void EnsureRenderBuffer(int width, int height);
 void FreeRenderBuffer();
 void InvalidateRenderBuffer();
 void RenderStaticToBufferInternal();
+void ShowPreviewWindow(int index);
+void HidePreviewWindow();
+void PreparePreviewAsync(int index);
+bool LoadThumbnailForPreview(int index, std::shared_ptr<Gdiplus::Bitmap>& outBitmap, int& outOrigW, int& outOrigH, std::wstring& errorText);
+void CalculatePreviewWindowSize(int origW, int origH, int& outWinW, int& outWinH, int& outScaledW, int& outScaledH, int& outImgOffX, int& outImgOffY);
+LRESULT CALLBACK PreviewPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 NOTIFYICONDATA nid = {};
 HWND g_hwnd = NULL;
 HWND g_hImageList = NULL;
@@ -481,6 +503,13 @@ HWND g_hSpinYUp = NULL;
 HWND g_hSpinYDown = NULL;
 HWND g_hSpinSizeUp = NULL;
 HWND g_hSpinSizeDown = NULL;
+HWND g_hPreviewWindow = NULL;
+int g_previewPendingIndex = -1;
+UINT_PTR g_previewTimerPrepare = 0;
+UINT_PTR g_previewTimerShow = 0;
+std::future<bool> g_previewFuture;
+PreviewWindowData g_previewWinData;
+std::mutex g_previewMutex;
 UniqueHBrush g_hBackgroundBrush(nullptr);
 UniqueHBrush g_hButtonBrush(nullptr);
 UniqueHBrush g_hButtonPressedBrush(nullptr);
@@ -514,6 +543,9 @@ int g_currentImageIndex = -1;
 #define DEFAULT_QUIT_KEY L'Q'
 #define DEFAULT_SETTINGS_KEY L'S'
 #define DEFAULT_CYCLE_KEY L'N'
+#define MAX_PREVIEW_WIDTH 280
+#define MAX_PREVIEW_HEIGHT 300
+#define PREVIEW_PADDING 4
 wchar_t g_toggleHotkeyKey = DEFAULT_TOGGLE_KEY;
 wchar_t g_quitHotkeyKey = DEFAULT_QUIT_KEY;
 wchar_t g_settingsHotkeyKey = DEFAULT_SETTINGS_KEY;
@@ -2231,147 +2263,298 @@ LRESULT HandleOwnerDrawEdit(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, E
 }
 LRESULT CALLBACK ImageListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     ListBoxState& state = g_listBoxStates[hwnd];
-    if (msg == WM_TIMER && wParam == 1) {
-        KillTimer(hwnd, state.tooltipTimer);
-        state.tooltipTimer = 0;
-        if (state.tooltipIndex != -1 && state.tooltipIndex < (int)g_imageFiles.size()) {
-            if (state.hoverIndex == state.tooltipIndex) {
-                if (!g_hPopupWindow)
-                    g_hPopupWindow = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"PopupInfoClass", NULL, WS_POPUP, 0, 0, 200, 100, hwnd, NULL, GetModuleHandle(NULL), NULL);
-                if (g_hPopupWindow) {
-                    std::wstring fullText = std::to_wstring(state.tooltipIndex + 1) + L". " + g_imageFiles[state.tooltipIndex].filename;
-                    std::wstring* storedText = (std::wstring*)GetWindowLongPtr(g_hPopupWindow, GWLP_USERDATA);
-                    if (storedText) 
-                        *storedText = fullText;
-                    else {
-                        storedText = new std::wstring(fullText);
-                        SetWindowLongPtr(g_hPopupWindow, GWLP_USERDATA, (LONG_PTR)storedText);
-                    }
-                    const int MAX_WIDTH = 280;
-                    const int LEFT_RIGHT_PADDING = 16;
-                    const int TOP_PADDING = 4;
-                    const int LINE_HEIGHT = 16;
-                    HDC hdc = GetDC(g_hPopupWindow);
-                    HFONT hOldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
-                    std::vector<std::wstring> lines;
-                    std::wstring remaining = fullText;
-                    int maxLineWidth = 0;
-                    while (!remaining.empty()) {
-                        int low = 1, high = (int)remaining.length();
-                        int best = 1;
-                        while (low <= high) {
-                            int mid = (low + high) / 2;
-                            std::wstring sub = remaining.substr(0, mid);
-                            SIZE size;
-                            GetTextExtentPoint32(hdc, sub.c_str(), mid, &size);
-                            if (size.cx <= MAX_WIDTH) {
-                                best = mid;
-                                low = mid + 1;
-                            } else high = mid - 1;
-                        }
-                        std::wstring line = remaining.substr(0, best);
-                        lines.push_back(line);
-                        remaining = remaining.substr(best);
-                        SIZE size;
-                        GetTextExtentPoint32(hdc, line.c_str(), (int)line.length(), &size);
-                        if (size.cx > maxLineWidth) 
-                            maxLineWidth = size.cx;
-                    }
-                    SelectObject(hdc, hOldFont);
-                    ReleaseDC(g_hPopupWindow, hdc);
-                    int width = maxLineWidth + LEFT_RIGHT_PADDING;
-                    int height = (int)lines.size() * LINE_HEIGHT + TOP_PADDING * 2;
-                    if (width < 60)
-                        width = 60;
-                    if (height < 30)
-                        height = 30;
-                    POINT pt;
-                    GetCursorPos(&pt);
-                    int x = pt.x;
-                    int y = pt.y + 20;
-                    HMONITOR hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                    MONITORINFO mi = {sizeof(mi)};
-                    GetMonitorInfo(hMonitor, &mi);
-                    if (x + width > mi.rcWork.right) 
-                        x = mi.rcWork.right - width;
-                    if (x < mi.rcWork.left) 
-                        x = mi.rcWork.left;
-                    if (y + height > mi.rcWork.bottom) 
-                        y = mi.rcWork.bottom - height;
-                    if (y < mi.rcWork.top) 
-                        y = mi.rcWork.top;
-                    SetWindowPos(g_hPopupWindow, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                    state.tooltipActive = true;
-                }
-            }
-        }
-        return 0;
-    }
-    if (msg == WM_MOUSEMOVE) {
-        LRESULT result = HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
-        if (state.dragging) {
-            if (state.tooltipTimer) {
-                KillTimer(hwnd, state.tooltipTimer); 
-                state.tooltipTimer = 0; 
-            }
-            if (state.tooltipActive) {
-                ShowWindow(g_hPopupWindow, SW_HIDE);
-                state.tooltipActive = false;
-            }
-            state.tooltipIndex = -1;
-            return result;
-        }
-        int newHover = state.hoverIndex;
-        if (newHover != state.tooltipIndex) {
-            if (state.tooltipActive) {
-                ShowWindow(g_hPopupWindow, SW_HIDE);
-                state.tooltipActive = false;
-            }
-            if (state.tooltipTimer) {
-                KillTimer(hwnd, state.tooltipTimer); 
-                state.tooltipTimer = 0; 
-            }
-            state.tooltipIndex = newHover;
-            if (newHover != -1 && newHover < (int)g_imageFiles.size()) {
-                HDC hdc = GetDC(hwnd);
-                HFONT hOldFont = (HFONT)SelectObject(hdc, g_hTabFont);
-                std::wstring fullText = std::to_wstring(newHover + 1) + L". " + g_imageFiles[newHover].filename;
-                RECT rc; GetClientRect(hwnd, &rc);
-                int maxWidth = rc.right - rc.left - 4;
-                bool needPopup = IsTextClipped(hdc, fullText, maxWidth);
-                SelectObject(hdc, hOldFont);
-                ReleaseDC(hwnd, hdc);
-                if (needPopup) 
-                    state.tooltipTimer = SetTimer(hwnd, 1, 1000, NULL);
-            }
-        }
-        return result;
-    }
-    if (msg == WM_MOUSELEAVE) {
-        if (state.tooltipTimer) {
-            KillTimer(hwnd, state.tooltipTimer);
-            state.tooltipTimer = 0;
-        }
-        if (state.tooltipActive) {
-            ShowWindow(g_hPopupWindow, SW_HIDE); 
-            state.tooltipActive = false;
-        }
-        state.tooltipIndex = -1;
-        return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
-    }
-    if (msg == WM_MOUSEWHEEL) {
-        if (state.tooltipTimer) {
+    switch (msg) {
+    case WM_NCDESTROY:
+        if (state.tooltipTimer) { 
             KillTimer(hwnd, state.tooltipTimer); 
             state.tooltipTimer = 0; 
         }
-        if (state.tooltipActive) {
-            ShowWindow(g_hPopupWindow, SW_HIDE);
-            state.tooltipActive = false;
+        if (g_previewTimerPrepare) { 
+            KillTimer(hwnd, g_previewTimerPrepare); 
+            g_previewTimerPrepare = 0; 
+        }
+        if (g_previewTimerShow) { 
+            KillTimer(hwnd, g_previewTimerShow); 
+            g_previewTimerShow = 0; 
+        }
+        HidePreviewWindow();
+        if (g_hPopupWindow) { 
+            DestroyWindow(g_hPopupWindow); 
+            g_hPopupWindow = NULL; 
+        }
+        g_listBoxStates.erase(hwnd);
+        break;
+    case WM_LBUTTONDBLCLK:
+        if (g_previewTimerPrepare) {
+            KillTimer(hwnd, g_previewTimerPrepare);
+            g_previewTimerPrepare = 0;
+        }
+        if (g_previewTimerShow) {
+            KillTimer(hwnd, g_previewTimerShow);
+            g_previewTimerShow = 0;
+        }
+        HidePreviewWindow();
+        if (g_previewFuture.valid()) {
+            g_previewFuture.wait();
+        }
+        g_previewPendingIndex = -1;
+        return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+    case WM_TIMER:
+        if (wParam == 1) {
+            KillTimer(hwnd, state.tooltipTimer);
+            state.tooltipTimer = 0;
+            if (state.tooltipIndex != -1 && state.tooltipIndex < (int)g_imageFiles.size()) {
+                if (state.hoverIndex == state.tooltipIndex) {
+                    if (!g_hPopupWindow)
+                        g_hPopupWindow = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"PopupInfoClass", NULL, WS_POPUP, 0, 0, 200, 100, hwnd, NULL, GetModuleHandle(NULL), NULL);
+                    if (g_hPopupWindow) {
+                        std::wstring fullText = std::to_wstring(state.tooltipIndex + 1) + L". " + g_imageFiles[state.tooltipIndex].filename;
+                        std::wstring* storedText = (std::wstring*)GetWindowLongPtr(g_hPopupWindow, GWLP_USERDATA);
+                        if (storedText) *storedText = fullText;
+                        else {
+                            storedText = new std::wstring(fullText);
+                            SetWindowLongPtr(g_hPopupWindow, GWLP_USERDATA, (LONG_PTR)storedText);
+                        }
+                        const int TOOLTIP_WIDTH = MAX_PREVIEW_WIDTH;
+                        const int LEFT_RIGHT_PADDING = 16;
+                        const int TEXT_AREA_WIDTH = TOOLTIP_WIDTH - LEFT_RIGHT_PADDING;
+                        const int TOP_PADDING = 4;
+                        const int LINE_HEIGHT = 16;
+                        HDC hdc = GetDC(g_hPopupWindow);
+                        HFONT hOldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
+                        std::vector<std::wstring> lines;
+                        std::wstring remaining = fullText;
+                        int maxLineWidth = 0;
+                        while (!remaining.empty()) {
+                            int low = 1, high = (int)remaining.length();
+                            int best = 1;
+                            while (low <= high) {
+                                int mid = (low + high) / 2;
+                                std::wstring sub = remaining.substr(0, mid);
+                                SIZE size;
+                                GetTextExtentPoint32(hdc, sub.c_str(), mid, &size);
+                                if (size.cx <= TEXT_AREA_WIDTH) { 
+                                    best = mid; 
+                                    low = mid + 1; 
+                                }
+                                else high = mid - 1;
+                            }
+                            std::wstring line = remaining.substr(0, best);
+                            lines.push_back(line);
+                            remaining = remaining.substr(best);
+                            SIZE size;
+                            GetTextExtentPoint32(hdc, line.c_str(), (int)line.length(), &size);
+                            if (size.cx > maxLineWidth) 
+                                maxLineWidth = size.cx;
+                        }
+                        SelectObject(hdc, hOldFont);
+                        ReleaseDC(g_hPopupWindow, hdc);
+                        int width = TOOLTIP_WIDTH;
+                        int height = (int)lines.size() * LINE_HEIGHT + TOP_PADDING * 2;
+                        if (height < 30) 
+                            height = 30;
+                        POINT pt;
+                        GetCursorPos(&pt);
+                        int x = pt.x;
+                        int y = pt.y - 15 - height;
+                        if (g_hPreviewWindow && IsWindowVisible(g_hPreviewWindow)) {
+                            RECT previewRect;
+                            GetWindowRect(g_hPreviewWindow, &previewRect);
+                            int previewTop = previewRect.top;
+                            if (y + height + 5 > previewTop) {
+                                y = previewTop - height - 5;
+                            }
+                        }
+                        HMONITOR hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi = {sizeof(mi)};
+                        GetMonitorInfo(hMonitor, &mi);
+                        if (x + width > mi.rcWork.right) 
+                            x = mi.rcWork.right - width;
+                        if (x < mi.rcWork.left) 
+                            x = mi.rcWork.left;
+                        if (y + height > mi.rcWork.bottom) 
+                            y = mi.rcWork.bottom - height;
+                        if (y < mi.rcWork.top) 
+                            y = mi.rcWork.top;
+                        SetWindowPos(g_hPopupWindow, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                        state.tooltipActive = true;
+                    }
+                }
+            }
+            return 0;
+        }
+        else if (wParam == TIMER_PREPARE_PREVIEW) {
+            KillTimer(hwnd, g_previewTimerPrepare);
+            g_previewTimerPrepare = 0;
+            if (g_previewPendingIndex >= 0 && g_previewPendingIndex < (int)g_imageFiles.size()) {
+                PreparePreviewAsync(g_previewPendingIndex);
+                g_previewTimerShow = SetTimer(hwnd, TIMER_SHOW_PREVIEW, 500, NULL);
+            }
+            return 0;
+        }
+        else if (wParam == TIMER_SHOW_PREVIEW) {
+            KillTimer(hwnd, g_previewTimerShow);
+            g_previewTimerShow = 0;
+            if (g_previewPendingIndex >= 0 && g_previewPendingIndex < (int)g_imageFiles.size()) {
+                ShowPreviewWindow(g_previewPendingIndex);
+            }
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT tme = {sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        LRESULT result = HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+        int newHover = state.hoverIndex;
+        if (!state.dragging) {
+            if (newHover != -1) {
+                if (newHover != state.tooltipIndex) {
+                    if (state.tooltipActive) {
+                        ShowWindow(g_hPopupWindow, SW_HIDE);
+                        state.tooltipActive = false;
+                    }
+                    if (state.tooltipTimer) { 
+                        KillTimer(hwnd, state.tooltipTimer); 
+                        state.tooltipTimer = 0; 
+                    }
+                    state.tooltipIndex = newHover;
+                    if (newHover < (int)g_imageFiles.size()) {
+                        HDC hdc = GetDC(hwnd);
+                        HFONT hOldFont = (HFONT)SelectObject(hdc, g_hTabFont);
+                        std::wstring fullText = std::to_wstring(newHover + 1) + L". " + g_imageFiles[newHover].filename;
+                        RECT rc; GetClientRect(hwnd, &rc);
+                        int maxWidth = rc.right - rc.left - 4;
+                        bool needPopup = IsTextClipped(hdc, fullText, maxWidth);
+                        SelectObject(hdc, hOldFont);
+                        ReleaseDC(hwnd, hdc);
+                        if (needPopup) {
+                            state.tooltipTimer = SetTimer(hwnd, 1, 1000, NULL);
+                        }
+                    }
+                }
+                if (newHover != g_previewPendingIndex) {
+                    if (g_previewTimerPrepare) { 
+                        KillTimer(hwnd, g_previewTimerPrepare); 
+                        g_previewTimerPrepare = 0; 
+                    }
+                    if (g_previewTimerShow) { 
+                        KillTimer(hwnd, g_previewTimerShow);
+                        g_previewTimerShow = 0; 
+                    }
+                    HidePreviewWindow();
+                    g_previewPendingIndex = newHover;
+                    g_previewTimerPrepare = SetTimer(hwnd, TIMER_PREPARE_PREVIEW, 500, NULL);
+                }
+            } else {
+                if (state.tooltipTimer) { 
+                    KillTimer(hwnd, state.tooltipTimer); 
+                    state.tooltipTimer = 0; 
+                }
+                if (state.tooltipActive) { 
+                    ShowWindow(g_hPopupWindow, SW_HIDE); 
+                    state.tooltipActive = false; 
+                }
+                state.tooltipIndex = -1;
+                if (g_previewTimerPrepare) { 
+                    KillTimer(hwnd, g_previewTimerPrepare); 
+                    g_previewTimerPrepare = 0; 
+                }
+                if (g_previewTimerShow) { 
+                    KillTimer(hwnd, g_previewTimerShow);
+                    g_previewTimerShow = 0; 
+                }
+                HidePreviewWindow();
+                g_previewPendingIndex = -1;
+            }
+        } else {
+            if (state.tooltipTimer) { 
+                KillTimer(hwnd, state.tooltipTimer); 
+                state.tooltipTimer = 0; 
+            }
+            if (state.tooltipActive) { 
+                ShowWindow(g_hPopupWindow, SW_HIDE); 
+                state.tooltipActive = false; 
+            }
+            state.tooltipIndex = -1;
+            if (g_previewTimerPrepare) { 
+                KillTimer(hwnd, g_previewTimerPrepare); 
+                g_previewTimerPrepare = 0; 
+            }
+            if (g_previewTimerShow) { 
+                KillTimer(hwnd, g_previewTimerShow);  
+                g_previewTimerShow = 0; }
+            HidePreviewWindow();
+            g_previewPendingIndex = -1;
+        }
+        return result;
+    }
+    case WM_MOUSELEAVE: {
+        LRESULT result = HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+        if (state.tooltipTimer) { 
+            KillTimer(hwnd, state.tooltipTimer); 
+            state.tooltipTimer = 0; 
+        }
+        if (state.tooltipActive) { 
+            ShowWindow(g_hPopupWindow, SW_HIDE); 
+            state.tooltipActive = false; 
         }
         state.tooltipIndex = -1;
+        if (g_previewTimerPrepare) { 
+            KillTimer(hwnd, g_previewTimerPrepare); 
+            g_previewTimerPrepare = 0; 
+        }
+        if (g_previewTimerShow) { 
+            KillTimer(hwnd, g_previewTimerShow);
+            g_previewTimerShow = 0; }
+        HidePreviewWindow();
+        g_previewPendingIndex = -1;
+        return result;
+    }
+    case WM_LBUTTONDOWN: {
+        if (state.tooltipTimer) { 
+            KillTimer(hwnd, state.tooltipTimer); 
+            state.tooltipTimer = 0; 
+        }
+        if (state.tooltipActive) { 
+            ShowWindow(g_hPopupWindow, SW_HIDE);
+            state.tooltipActive = false; 
+        }
+        state.tooltipIndex = -1;
+        if (g_previewTimerPrepare) { 
+            KillTimer(hwnd, g_previewTimerPrepare); 
+            g_previewTimerPrepare = 0; 
+        }
+        if (g_previewTimerShow) { 
+            KillTimer(hwnd, g_previewTimerShow); 
+            g_previewTimerShow = 0; 
+        }
+        HidePreviewWindow();
+        g_previewPendingIndex = -1;
         return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
     }
-    if (msg == WM_PAINT) {
+    case WM_CAPTURECHANGED: {
+        if (state.tooltipTimer) { 
+            KillTimer(hwnd, state.tooltipTimer); 
+            state.tooltipTimer = 0; 
+        }
+        if (state.tooltipActive) { 
+            ShowWindow(g_hPopupWindow, SW_HIDE); 
+            state.tooltipActive = false; 
+        }
+        state.tooltipIndex = -1;
+        if (g_previewTimerPrepare) { 
+            KillTimer(hwnd, g_previewTimerPrepare); 
+            g_previewTimerPrepare = 0; 
+        }
+        if (g_previewTimerShow) { 
+            KillTimer(hwnd, g_previewTimerShow); 
+            g_previewTimerShow = 0; 
+        }
+        HidePreviewWindow();
+        g_previewPendingIndex = -1;
+        return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+    }
+    case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
@@ -2386,7 +2569,9 @@ LRESULT CALLBACK ImageListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         EndPaint(hwnd, &ps);
         return 0;
     }
-    return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+    default: return HandleOwnerDrawListBox(hwnd, msg, wParam, lParam, ID_IMAGE_LIST);
+    }
+    return 0;
 }
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -2601,6 +2786,245 @@ std::wstring ReadWholeFile(const std::wstring& path) {
     std::wstring result(len, L'\0');
     MultiByteToWideChar(CP_ACP, 0, (LPCCH)buffer.data(), size, &result[0], len);
     return result;
+}
+void CalculatePreviewWindowSize(int origW, int origH, int& outWinW, int& outWinH, int& outScaledW, int& outScaledH, int& outImgOffX, int& outImgOffY) {
+    HDC hdc = GetDC(NULL);
+    HFONT oldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
+    SIZE headerSize;
+    GetTextExtentPoint32(hdc, L"Preview:", 8, &headerSize);
+    SelectObject(hdc, oldFont);
+    ReleaseDC(NULL, hdc);
+    int headerHeight = headerSize.cy + 2;
+    int maxImgW = MAX_PREVIEW_WIDTH  - 2 * PREVIEW_PADDING;
+    int maxImgH = MAX_PREVIEW_HEIGHT - 2 * PREVIEW_PADDING - headerHeight;
+    float scale = 1.0f;
+    if (origW > maxImgW || origH > maxImgH)
+        scale = std::min((float)maxImgW / origW, (float)maxImgH / origH);
+    outScaledW = std::max(1, (int)(origW * scale));
+    outScaledH = std::max(1, (int)(origH * scale));
+    outWinW = outScaledW + 2 * PREVIEW_PADDING;
+    outWinH = outScaledH + 2 * PREVIEW_PADDING + headerHeight;
+    int minWinW = headerSize.cx + 2 * PREVIEW_PADDING;
+    if (outWinW < minWinW) 
+        outWinW = minWinW;
+    outImgOffX = (outWinW - outScaledW) / 2;
+    outImgOffY = PREVIEW_PADDING + headerHeight;
+}
+void CalculatePreviewErrorWindowSize(const std::wstring& errorText, int& outWinW, int& outWinH) {
+    HDC hdc = GetDC(NULL);
+    HFONT oldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
+    SIZE headerSize;
+    GetTextExtentPoint32(hdc, L"Preview:", 8, &headerSize);
+    int lineHeight = headerSize.cy + 3;
+    int headerHeight = headerSize.cy + 4;
+    int maxTextWidth = MAX_PREVIEW_WIDTH - 2 * PREVIEW_PADDING;
+    std::vector<std::wstring> lines;
+    std::wstring remaining = errorText;
+    while (!remaining.empty()) {
+        int low = 1, high = (int)remaining.length();
+        int best = 1;
+        while (low <= high) {
+            int mid = (low + high) / 2;
+            std::wstring sub = remaining.substr(0, mid);
+            SIZE size;
+            GetTextExtentPoint32(hdc, sub.c_str(), mid, &size);
+            if (size.cx <= maxTextWidth) {
+                best = mid;
+                low = mid + 1;
+            } else high = mid - 1;
+        }
+        lines.push_back(remaining.substr(0, best));
+        remaining = remaining.substr(best);
+    }
+    int minWinW = headerSize.cx + 2 * PREVIEW_PADDING;
+    int maxLineW = 0;
+    for (const auto& line : lines) {
+        SIZE sz;
+        GetTextExtentPoint32(hdc, line.c_str(), (int)line.length(), &sz);
+        if (sz.cx > maxLineW) 
+            maxLineW = sz.cx;
+    }
+    int textW = maxLineW + 2 * PREVIEW_PADDING;
+    outWinW = std::max(minWinW, textW);
+    outWinH = PREVIEW_PADDING + headerHeight + (int)lines.size() * lineHeight + PREVIEW_PADDING;
+    SelectObject(hdc, oldFont);
+    ReleaseDC(NULL, hdc);
+}
+void PreparePreviewAsync(int index) {
+    if (index < 0 || index >= (int)g_imageFiles.size()) 
+        return;
+    if (g_previewFuture.valid())
+        g_previewFuture.wait();
+    g_previewFuture = std::async(std::launch::async, [index]() -> bool {
+        std::lock_guard<std::mutex> lock(g_previewMutex);
+        g_previewWinData.errorText.clear();
+        g_previewWinData.thumbnail.reset();
+        g_previewWinData.showLoading = false;
+        ImageFile& img = g_imageFiles[index];
+        DWORD attr = GetFileAttributesW(img.path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            g_previewWinData.errorText = L"File not found. File is moved or deleted.";
+            CalculatePreviewErrorWindowSize(g_previewWinData.errorText,
+                g_previewWinData.winWidth, g_previewWinData.winHeight);
+            return false;
+        }
+        int origW, origH;
+        std::wstring err;
+        std::shared_ptr<Gdiplus::Bitmap> thumb;
+        if (!LoadThumbnailForPreview(index, thumb, origW, origH, err)) {
+            g_previewWinData.errorText = err;
+            CalculatePreviewErrorWindowSize(err,
+                g_previewWinData.winWidth, g_previewWinData.winHeight);
+            return false;
+        }
+        int winW, winH, scaledW, scaledH, offX, offY;
+        CalculatePreviewWindowSize(origW, origH, winW, winH, scaledW, scaledH, offX, offY);
+        img.thumbnail = thumb;
+        img.thumbnailValid = true;
+        img.originalWidth = origW;
+        img.originalHeight = origH;
+        g_previewWinData.thumbnail = thumb;
+        g_previewWinData.winWidth = winW;
+        g_previewWinData.winHeight = winH;
+        g_previewWinData.scaledW = scaledW;
+        g_previewWinData.scaledH = scaledH;
+        g_previewWinData.imageOffsetX = offX;
+        g_previewWinData.imageOffsetY = offY;
+        g_previewWinData.showLoading = false;
+        return true;
+    });
+}
+void ShowPreviewWindow(int index) {
+    if (index < 0 || index >= (int)g_imageFiles.size()) 
+        return;
+    HidePreviewWindow();
+    std::lock_guard<std::mutex> lock(g_previewMutex);
+    if (g_previewFuture.valid() && g_previewFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (g_previewWinData.winWidth == 0) {
+            HDC hdc = GetDC(NULL);
+            HFONT oldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
+            SIZE headerSize;
+            GetTextExtentPoint32(hdc, L"Preview:", 8, &headerSize);
+            SelectObject(hdc, oldFont);
+            ReleaseDC(NULL, hdc);
+            g_previewWinData.winWidth = headerSize.cx + 2 * PREVIEW_PADDING;
+            g_previewWinData.winHeight = headerSize.cy + 2 * PREVIEW_PADDING + 20;
+            g_previewWinData.scaledW = 0;
+            g_previewWinData.scaledH = 0;
+        }
+        g_previewWinData.showLoading = true;
+    }
+    POINT pt;
+    GetCursorPos(&pt);
+    int x = pt.x;
+    int y = pt.y + 20;
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfo(hMon, &mi);
+    if (x + g_previewWinData.winWidth > mi.rcWork.right)
+        x = mi.rcWork.right - g_previewWinData.winWidth;
+    if (x < mi.rcWork.left) 
+        x = mi.rcWork.left;
+    if (y + g_previewWinData.winHeight > mi.rcWork.bottom)
+        y = pt.y - g_previewWinData.winHeight - 20;
+    if (y < mi.rcWork.top) 
+        y = mi.rcWork.top;
+    g_hPreviewWindow = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"PreviewPopupClass", NULL, WS_POPUP, x, y, g_previewWinData.winWidth, g_previewWinData.winHeight, NULL, NULL, GetModuleHandle(NULL), NULL);
+    if (g_hPreviewWindow) {
+        SetWindowPos(g_hPreviewWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+void HidePreviewWindow() {
+    if (g_hPreviewWindow) {
+        DestroyWindow(g_hPreviewWindow);
+        g_hPreviewWindow = NULL;
+    }
+}
+LRESULT CALLBACK PreviewPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        SIZE sz;
+        GetTextExtentPoint32(hdc, L"Preview:", 8, &sz);
+        int headerHeight = sz.cy + 4;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, g_hMenuBackgroundBrush.get());
+        COLORREF outerColor = RGB(160, 160, 160);
+        COLORREF innerColor = RGB(240, 240, 240);
+        HBRUSH hOuterBrush = CreateSolidBrush(outerColor);
+        HBRUSH hInnerBrush = CreateSolidBrush(innerColor);
+        RECT rcTopOuter = {rc.left, rc.top, rc.right, rc.top + 1};
+        FillRect(hdc, &rcTopOuter, hOuterBrush);
+        RECT rcBottomOuter = {rc.left, rc.bottom - 1, rc.right, rc.bottom};
+        FillRect(hdc, &rcBottomOuter, hOuterBrush);
+        RECT rcLeftOuter = {rc.left, rc.top + 1, rc.left + 1, rc.bottom - 1};
+        FillRect(hdc, &rcLeftOuter, hOuterBrush);
+        RECT rcRightOuter = {rc.right - 1, rc.top + 1, rc.right, rc.bottom - 1};
+        FillRect(hdc, &rcRightOuter, hOuterBrush);
+        RECT rcTopInner = {rc.left + 1, rc.top + 1, rc.right - 1, rc.top + 3};
+        FillRect(hdc, &rcTopInner, hInnerBrush);
+        RECT rcBottomInner = {rc.left + 1, rc.bottom - 3, rc.right - 1, rc.bottom - 1};
+        FillRect(hdc, &rcBottomInner, hInnerBrush);
+        RECT rcLeftInner = {rc.left + 1, rc.top + 3, rc.left + 3, rc.bottom - 3};
+        FillRect(hdc, &rcLeftInner, hInnerBrush);
+        RECT rcRightInner = {rc.right - 3, rc.top + 3, rc.right - 1, rc.bottom - 3};
+        FillRect(hdc, &rcRightInner, hInnerBrush);
+        DeleteObject(hOuterBrush);
+        DeleteObject(hInnerBrush);
+        HFONT oldFont = (HFONT)SelectObject(hdc, g_hMenuFont);
+        SetTextColor(hdc, g_menuTextColor);
+        SetBkMode(hdc, TRANSPARENT);
+        RECT headerRect = {rc.left + PREVIEW_PADDING, rc.top + PREVIEW_PADDING, rc.right - PREVIEW_PADDING, rc.top + PREVIEW_PADDING + headerHeight};
+        DrawText(hdc, L"Preview:", -1, &headerRect, DT_LEFT | DT_TOP | DT_SINGLELINE);
+        std::lock_guard<std::mutex> lock(g_previewMutex);
+        if (g_previewWinData.showLoading) {
+            RECT loadRect = {rc.left + PREVIEW_PADDING, rc.top + PREVIEW_PADDING + 20, rc.right - PREVIEW_PADDING, rc.bottom - PREVIEW_PADDING};
+            DrawText(hdc, L"Loading...", -1, &loadRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        else if (!g_previewWinData.errorText.empty()) {
+            RECT errRect = {rc.left + PREVIEW_PADDING, rc.top + PREVIEW_PADDING + headerHeight, rc.right - PREVIEW_PADDING, rc.bottom - PREVIEW_PADDING};
+            DrawText(hdc, g_previewWinData.errorText.c_str(), -1, &errRect, DT_LEFT | DT_WORDBREAK);
+        }
+        else if (g_previewWinData.thumbnail) {
+            Gdiplus::Graphics gfx(hdc);
+            gfx.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+            gfx.DrawImage(g_previewWinData.thumbnail.get(), g_previewWinData.imageOffsetX, g_previewWinData.imageOffsetY, g_previewWinData.scaledW, g_previewWinData.scaledH);
+        }
+        SelectObject(hdc, oldFont);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DESTROY:
+        break;
+    }
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+bool LoadThumbnailForPreview(int index, std::shared_ptr<Gdiplus::Bitmap>& outBitmap, int& outOrigW, int& outOrigH, std::wstring& errorText) {
+    const std::wstring& path = g_imageFiles[index].path;
+    auto bitmap = std::make_shared<Gdiplus::Bitmap>(path.c_str());
+    if (!bitmap || bitmap->GetLastStatus() != Gdiplus::Ok) {
+        errorText = L"Failed to load image. The file may be corrupted\nor in an unsupported format.";
+        return false;
+    }
+    outOrigW = bitmap->GetWidth();
+    outOrigH = bitmap->GetHeight();
+    if (outOrigW <= 0 || outOrigH <= 0) {
+        errorText = L"Failed to load image. Invalid dimensions.";
+        return false;
+    }
+    int winW, winH, scaledW, scaledH, offX, offY;
+    CalculatePreviewWindowSize(outOrigW, outOrigH, winW, winH, scaledW, scaledH, offX, offY);
+    auto scaledBitmap = std::make_shared<Gdiplus::Bitmap>(scaledW, scaledH, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(scaledBitmap.get());
+    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+    g.DrawImage(bitmap.get(), 0, 0, scaledW, scaledH);
+    outBitmap = scaledBitmap;
+    return true;
 }
 std::map<std::wstring, std::map<std::wstring, std::wstring>> ParseIni(const std::wstring& content) {
     std::map<std::wstring, std::map<std::wstring, std::wstring>> result;
@@ -3100,10 +3524,13 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     return DefWindowProc(hwnd, uMsg, wParam, lParam);
 }
 void RemoveImageFromList(int index) {
-    if (index < 0 || index >= (int)g_imageFiles.size()) return;
+    if (index < 0 || index >= (int)g_imageFiles.size()) 
+        return;
     if (index == g_currentImageIndex) {
-        if (g_animatedGIFShared) g_animatedGIFShared->StopAnimation();
-        if (g_currentOverlay) DestroyWindow(g_currentOverlay);
+        if (g_animatedGIFShared) 
+            g_animatedGIFShared->StopAnimation();
+        if (g_currentOverlay) 
+            DestroyWindow(g_currentOverlay);
         g_currentOverlay = NULL;
         g_currentOverlayAtomic = nullptr;
         { 
@@ -3148,11 +3575,23 @@ void RemoveImageFromList(int index) {
         else if (index == g_lastSuccessfulImageIndex) 
             g_lastSuccessfulImageIndex = -1;
     }
+    HidePreviewWindow();
+    if (g_previewTimerPrepare) {
+        KillTimer(g_hImageList, g_previewTimerPrepare);
+        g_previewTimerPrepare = 0;
+    }
+    if (g_previewTimerShow) {
+        KillTimer(g_hImageList, g_previewTimerShow);
+        g_previewTimerShow = 0;
+    }
+    if (g_previewFuture.valid()) {
+        g_previewFuture.wait();
+    }
+    g_previewPendingIndex = -1;
     if (g_hImageList) 
         InvalidateRect(g_hImageList, NULL, TRUE);
     g_settingsChanged = true;
 }
-
 void CreateOverlayWindow(int imageIndex, bool saveToIni) {
     if (imageIndex < 0 || imageIndex >= (int)g_imageFiles.size()) 
         return;
@@ -3189,7 +3628,7 @@ void CreateOverlayWindow(int imageIndex, bool saveToIni) {
                 g_currentImageIndex = -1;
                 g_imageListSelected = -1;
                 if (g_hImageList) 
-                InvalidateRect(g_hImageList, NULL, TRUE);
+                    InvalidateRect(g_hImageList, NULL, TRUE);
             }
         }
         return;
@@ -4451,19 +4890,49 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             if (g_currentOverlay) ShowWindow(g_currentOverlay, SW_HIDE);
             UpdateWindow(g_hwnd);
             g_programExiting = true;
-            if (g_monitorNamesThread.joinable()) 
+            if (g_monitorNamesThread.joinable())
                 g_monitorNamesThread.join();
-            if (g_currentOverlay) { 
-                DestroyWindow(g_currentOverlay); 
-                g_currentOverlay = NULL; 
-                g_currentOverlayAtomic = nullptr; 
+            HidePreviewWindow();
+            if (g_previewTimerPrepare) { 
+                KillTimer(g_hImageList, g_previewTimerPrepare); 
+                g_previewTimerPrepare = 0; 
             }
-            if (g_hPopupWindow) { 
-                DestroyWindow(g_hPopupWindow); 
-                g_hPopupWindow = NULL; 
+            if (g_previewTimerShow) { 
+                KillTimer(g_hImageList, g_previewTimerShow); 
+                g_previewTimerShow = 0; 
             }
-            if (g_hMenuOwner) 
+            if (g_currentOverlay) {
+                DestroyWindow(g_currentOverlay);
+                g_currentOverlay = NULL;
+                g_currentOverlayAtomic = nullptr;
+            }
+            if (g_hPopupWindow) {
+                DestroyWindow(g_hPopupWindow);
+                g_hPopupWindow = NULL;
+            }
+            if (g_hMenuOwner)
                 DestroyWindow(g_hMenuOwner);
+            if (g_previewFuture.valid())
+                g_previewFuture.wait();
+            for (auto& img : g_imageFiles) {
+                img.thumbnail.reset();
+                img.thumbnailValid = false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_previewMutex);
+                g_previewWinData.thumbnail.reset();
+            }
+            StopRenderThread();
+            FreeRenderBuffer();
+            {
+                std::lock_guard<std::mutex> lock(g_renderDataMutex);
+                g_cachedBitmapShared.reset();
+                g_animatedGIFShared.reset();
+            }
+            UnregisterHotkeys();
+            if (g_settingsChanged)
+                SaveAllSettingsToIni();
+            Shell_NotifyIcon(NIM_DELETE, &nid);
             if (g_oldImageListProc) 
                 SetWindowLongPtr(g_hImageList, GWLP_WNDPROC, (LONG_PTR)g_oldImageListProc);
             if (g_oldMonitorListProc) 
@@ -4516,17 +4985,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 SetWindowLongPtr(g_hSpinSizeUp, GWLP_WNDPROC, (LONG_PTR)g_oldSpinSizeUpProc);
             if (g_oldSpinSizeDownProc) 
                 SetWindowLongPtr(g_hSpinSizeDown, GWLP_WNDPROC, (LONG_PTR)g_oldSpinSizeDownProc);
-            StopRenderThread();
-            FreeRenderBuffer();
-            UnregisterHotkeys();
-            if (g_settingsChanged) 
-                SaveAllSettingsToIni();
-            Shell_NotifyIcon(NIM_DELETE, &nid);
-            { 
-                std::lock_guard<std::mutex> lock(g_renderDataMutex); 
-                g_cachedBitmapShared.reset(); 
-                g_animatedGIFShared.reset(); 
-            }
             SafeGdiplusShutdown();
             if (g_hTabFont) 
                 DeleteObject(g_hTabFont);
@@ -4788,6 +5246,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wcPopup.lpszClassName = L"PopupInfoClass";
     wcPopup.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClass(&wcPopup);
+    WNDCLASS wcPreview = {};
+    wcPreview.lpfnWndProc = PreviewPopupWndProc;
+    wcPreview.hInstance = hInstance;
+    wcPreview.hbrBackground = NULL;
+    wcPreview.lpszClassName = L"PreviewPopupClass";
+    wcPreview.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClass(&wcPreview);
     WNDCLASS wcMenuOwner = {};
     wcMenuOwner.lpfnWndProc = MenuOwnerProc;
     wcMenuOwner.hInstance = hInstance;
