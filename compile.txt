@@ -2,4 +2,4 @@ logo.ico -> resources.o
 windres resources.rc -o resources.o
 
 main.cpp -> CustomDesktopOverlay.exe
-g++ -std=c++17 -O3 -municode -mwindows main.cpp resources.o -o CustomDesktopOverlay.exe -static -static-libgcc -static-libstdc++ -lshell32 -lcomctl32 -lgdiplus -lole32 -lwindowscodecs -Wl,--strip-all -ffunction-sections -fdata-sections -Wl,--gc-sections -fno-ident -flto -fvisibility=hidden -pipe -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--no-insert-timestamp -DUNICODE -D_UNICODE -pthread
+g++ -std=c++17 -O3 -municode -mwindows main.cpp resources.o -o CustomDesktopOverlay.exe -static -static-libgcc -static-libstdc++ -lshell32 -lcomctl32 -lgdiplus -lole32 -loleaut32 -lwindowscodecs -Wl,--strip-all -ffunction-sections -fdata-sections -Wl,--gc-sections -fno-ident -flto -fvisibility=hidden -pipe -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--no-insert-timestamp -DUNICODE -D_UNICODE -pthread

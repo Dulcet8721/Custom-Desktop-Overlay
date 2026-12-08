@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <uiautomationclient.h>
 #include <string>
 #include <vector>
 #include <shellapi.h>
@@ -62,6 +63,7 @@
 #define TIMER_SHOW_PREVIEW 1038
 #define WM_UPDATE_MONITOR_NAMES (WM_APP + 1)
 #define WM_SHOW_AND_MESSAGE (WM_APP + 2)
+#define WM_TASKBAR_CLICK_CHECK (WM_APP + 3)
 using namespace Gdiplus;
 struct ImageSettings {
     int monitor = 0;
@@ -495,6 +497,8 @@ HWND g_hReverseDirectionCheckbox = NULL;
 HFONT g_hTabFont = NULL;
 HFONT g_hMenuFont = NULL;
 HICON g_hMainIcon = NULL;
+HHOOK g_taskbarMouseHook = NULL;
+IUIAutomation* g_uiautomation = nullptr;
 HWND g_hPopupWindow = NULL;
 HWND g_hMenuOwner = NULL;
 HWND g_hSpinXUp = NULL;
@@ -716,7 +720,7 @@ std::vector<std::pair<std::wstring, std::wstring>> GetMonitorFriendlyNamesPowerS
                     auto toWide = [](const std::string& s) -> std::wstring {
                         int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, NULL, 0);
                         if (len <= 0) 
-                            return L"";
+                            return {};
                         std::wstring w(len, 0);
                         MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], len);
                         w.pop_back();
@@ -739,21 +743,21 @@ std::vector<std::pair<std::wstring, std::wstring>> GetMonitorFriendlyNamesPowerS
 std::wstring ExtractModelFromInstanceName(const std::wstring& instanceName) {
     size_t start = instanceName.find(L'\\');
     if (start == std::wstring::npos) 
-        return L"";
+        return {};
     start++;
     size_t end = instanceName.find(L'\\', start);
     if (end == std::wstring::npos) 
-        return L"";
+        return {};
     return instanceName.substr(start, end - start);
 }
 std::wstring ExtractModelFromDeviceID(const std::wstring& deviceID) {
     size_t start = deviceID.find(L'#');
     if (start == std::wstring::npos) 
-        return L"";
+        return {};
     start++;
     size_t end = deviceID.find(L'#', start);
     if (end == std::wstring::npos) 
-        return L"";
+        return {};
     return deviceID.substr(start, end - start);
 }
 LRESULT CALLBACK MenuOwnerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -849,6 +853,90 @@ void ForceForegroundWindow(HWND hwnd) {
     } else SetForegroundWindow(hwnd);
     BringWindowToTop(hwnd);
     SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+}
+std::wstring GetExecutableFullPath() {
+    std::wstring path(MAX_PATH, L'\0');
+    DWORD len = GetModuleFileNameW(NULL, &path[0], (DWORD)path.size());
+    while (len == path.size() && path.size() < 32768) {
+        path.resize(path.size() * 2);
+        len = GetModuleFileNameW(NULL, &path[0], (DWORD)path.size());
+    }
+    path.resize(len);
+    return path;
+}
+const std::wstring& GetTaskbarAppId() {
+    static const std::wstring appId = L"Appid: " + GetExecutableFullPath();
+    return appId;
+}
+bool IsPointOnTaskbar(POINT pt) {
+    HWND hwnd = WindowFromPoint(pt);
+    if (!hwnd) 
+        return false;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    wchar_t className[64] = {};
+    if (!root || !GetClassNameW(root, className, _countof(className))) 
+        return false;
+    return wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+}
+// A window without WS_MINIMIZEBOX gets no message when its active taskbar button
+// is clicked, so detect the click and verify its target through UI Automation.
+bool IsOwnTaskbarButtonAtPoint(POINT pt) {
+    if (!g_uiautomation) {
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), NULL, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void**)&g_uiautomation)) || !g_uiautomation)
+            return false;
+    }
+    IUIAutomationElement* element = nullptr;
+    if (FAILED(g_uiautomation->ElementFromPoint(pt, &element)) || !element) 
+        return false;
+    const std::wstring& appId = GetTaskbarAppId();
+    bool match = false;
+    IUIAutomationElement* current = element;
+    for (int depth = 0; current && depth < 4 && !match; ++depth) {
+        BSTR automationId = nullptr;
+        if (SUCCEEDED(current->get_CurrentAutomationId(&automationId)) && automationId) {
+            match = (_wcsicmp(automationId, appId.c_str()) == 0);
+            SysFreeString(automationId);
+        }
+        IUIAutomationElement* parent = nullptr;
+        if (!match) {
+            IUIAutomationTreeWalker* walker = nullptr;
+            if (SUCCEEDED(g_uiautomation->get_ControlViewWalker(&walker)) && walker) {
+                walker->GetParentElement(current, &parent);
+                walker->Release();
+            }
+        }
+        current->Release();
+        current = parent;
+    }
+    if (current) 
+        current->Release();
+    return match;
+}
+LRESULT CALLBACK TaskbarClickMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    static bool pressedOnTaskbar = false;
+    static POINT pressPoint = {0, 0};
+    if (nCode == HC_ACTION) {
+        MSLLHOOKSTRUCT* info = (MSLLHOOKSTRUCT*)lParam;
+        if (wParam == WM_LBUTTONDOWN) {
+            pressedOnTaskbar = false;
+            if (g_hwnd && IsWindowVisible(g_hwnd) && GetForegroundWindow() == g_hwnd && IsPointOnTaskbar(info->pt)) {
+                pressedOnTaskbar = true;
+                pressPoint = info->pt;
+            }
+        } else if (wParam == WM_LBUTTONUP) {
+            bool wasPressed = pressedOnTaskbar;
+            pressedOnTaskbar = false;
+            if (wasPressed) {
+                int dx = info->pt.x - pressPoint.x;
+                int dy = info->pt.y - pressPoint.y;
+                if (dx >= -GetSystemMetrics(SM_CXDRAG) && dx <= GetSystemMetrics(SM_CXDRAG) &&
+                    dy >= -GetSystemMetrics(SM_CYDRAG) && dy <= GetSystemMetrics(SM_CYDRAG)) {
+                    PostMessage(g_hwnd, WM_TASKBAR_CLICK_CHECK, 0, MAKELPARAM((WORD)(short)info->pt.x, (WORD)(short)info->pt.y));
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_taskbarMouseHook, nCode, wParam, lParam);
 }
 void UpdateMonitorList() {
     {
@@ -4867,6 +4955,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             SetBkColor((HDC)wParam, g_darkTheme ? RGB(25,25,25) : RGB(255,255,255));
             SetTextColor((HDC)wParam, g_textColor);
             return (LRESULT)g_hBackgroundBrush.get();
+        case WM_TASKBAR_CLICK_CHECK: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (IsWindowVisible(hwnd) && IsOwnTaskbarButtonAtPoint(pt)) {
+                ShowWindow(hwnd, SW_HIDE);
+                g_windowVisible = false;
+            }
+            return 0;
+        }
         case WM_TRAYICON:
             if (lParam == WM_LBUTTONDBLCLK) {
                 g_windowVisible = !g_windowVisible;
@@ -4887,6 +4983,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         case WM_DESTROY: {
             ShowWindow(g_hwnd, SW_HIDE);
+            if (g_taskbarMouseHook) {
+                UnhookWindowsHookEx(g_taskbarMouseHook);
+                g_taskbarMouseHook = NULL;
+            }
+            if (g_uiautomation) {
+                g_uiautomation->Release();
+                g_uiautomation = nullptr;
+            }
             if (g_currentOverlay) ShowWindow(g_currentOverlay, SW_HIDE);
             UpdateWindow(g_hwnd);
             g_programExiting = true;
@@ -5263,6 +5367,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hwnd = CreateWindowEx(0, CLASS_NAME, L"Custom Desktop Overlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 300, 300, NULL, NULL, hInstance, NULL);
     if (!g_hwnd) 
         return 0;
+    g_taskbarMouseHook = SetWindowsHookExW(WH_MOUSE_LL, TaskbarClickMouseProc, hInstance, 0);
     ShowWindow(g_hwnd, SW_HIDE);
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0)) {
