@@ -1,5 +1,8 @@
 logo.ico -> resources.o
 windres resources.rc -o resources.o
 
-main.cpp -> CustomDesktopOverlay.exe
-g++ -std=c++17 -O3 -municode -mwindows main.cpp resources.o -o CustomDesktopOverlay.exe -static -static-libgcc -static-libstdc++ -lshell32 -lcomctl32 -lgdiplus -lole32 -loleaut32 -lwindowscodecs -Wl,--strip-all -ffunction-sections -fdata-sections -Wl,--gc-sections -fno-ident -flto -fvisibility=hidden -pipe -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--no-insert-timestamp -DUNICODE -D_UNICODE -pthread
+main.cpp -> CustomDesktopOverlay.exe (release, portable)
+g++ -std=c++17 -O3 -municode -mwindows main.cpp resources.o -o CustomDesktopOverlay.exe -static -lshell32 -lcomctl32 -lgdiplus -lole32 -loleaut32 -lwindowscodecs -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--strip-all -Wl,--no-insert-timestamp -D_UNICODE -DNDEBUG -pipe -pthread
+
+main.cpp -> CustomDesktopOverlay.exe (native build for your CPU, maximum performance; not portable)
+g++ -std=c++17 -O3 -march=native -municode -mwindows main.cpp resources.o -o CustomDesktopOverlay.exe -static -lshell32 -lcomctl32 -lgdiplus -lole32 -loleaut32 -lwindowscodecs -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--strip-all -Wl,--no-insert-timestamp -D_UNICODE -DNDEBUG -pipe -pthread
